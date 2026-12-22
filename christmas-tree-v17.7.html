@@ -1068,10 +1068,20 @@ function loop() {
 }
 
 async function startCamera() {
-  const stream = await navigator.mediaDevices.getUserMedia({
-    video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
-    audio: false
-  });
+  panel.classList.add('show');
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    throw new Error('当前环境不支持摄像头（需 https 或 localhost）');
+  }
+  status('等待摄像头授权…');
+  const stream = await Promise.race([
+    navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
+      audio: false
+    }),
+    new Promise((_, rej) => setTimeout(
+      () => rej(new Error('授权超时：点地址栏摄像头图标允许访问后重试')), 20000
+    ))
+  ]);
   video.srcObject = stream;
   await video.play();
   running = true;
@@ -1082,7 +1092,7 @@ async function startCamera() {
   loop();
 }
 
-async function boot(readonly) {
+async function boot(mode) {
   if (starting || landmarker) return;
   starting = true;
   try {
@@ -1103,14 +1113,20 @@ async function boot(readonly) {
     } catch (e) {
       landmarker = await HandLandmarker.createFromOptions(vision, opts('CPU'));
     }
-    status('模型就绪 · 请求摄像头权限…');
     window.__gestureReady = true;
-    if (!readonly) await startCamera();
-    else status('模型加载成功（只读自检模式）');
+    if (mode === 'camera') {
+      status('模型就绪 · 请求摄像头权限…');
+      await startCamera();
+    } else if (mode === 'selftest') {
+      status('模型加载成功（只读自检模式）');
+    } else {
+      status('模型就绪 · 点 ✋ 开启手势');
+    }
   } catch (err) {
     console.error('[gesture] init failed', err);
     window.__gestureError = String(err && err.message || err);
     status('手势不可用：' + (window.__gestureError || '初始化失败') + '，仍可用鼠标拖动');
+    document.getElementById('gBar').classList.remove('show');
     btn.classList.remove('on');
   } finally {
     starting = false;
@@ -1129,13 +1145,27 @@ btn.addEventListener('click', function () {
     btn.classList.remove('on');
     window.__tree.reset();
     status('手势已关闭');
+  } else if (starting) {
+    document.getElementById('camPanel').classList.add('show');
+    status('模型加载中，请稍候…');
+  } else if (landmarker) {
+    startCamera().catch(err => {
+      console.error('[gesture] camera failed', err);
+      status('摄像头不可用：' + (err && err.message || err));
+      btn.classList.remove('on');
+    });
   } else {
-    boot(false);
+    boot('camera');
   }
 });
 
 /* 自检模式：?selftest=1 只加载模型，不开摄像头 */
-if (location.search.indexOf('selftest=1') >= 0) boot(true);
+if (location.search.indexOf('selftest=1') >= 0) boot('selftest');
+
+/* 页面空闲后静默预载模型，避免首次点击 ✋ 还要等十几 MB */
+if (location.search.indexOf('selftest=1') < 0) {
+  setTimeout(function () { if (!landmarker && !starting) boot('preload'); }, 2500);
+}
 
 /* 调试接口：便于自动化验证手势映射 */
 window.__gesture = {
