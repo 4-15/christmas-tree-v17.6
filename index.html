@@ -341,9 +341,9 @@
 
     // 雪地
     const sg = g.createLinearGradient(0, gy, 0, H);
-    sg.addColorStop(0, '#0c1a26');
-    sg.addColorStop(0.35, '#08131c');
-    sg.addColorStop(1, '#03070c');
+    sg.addColorStop(0, '#17293b');
+    sg.addColorStop(0.3, '#101f2d');
+    sg.addColorStop(1, '#060d15');
     g.fillStyle = sg;
     g.beginPath();
     g.moveTo(0, H);
@@ -363,19 +363,29 @@
     rg.addColorStop(0.28, 'rgba(96,150,196,0.10)');
     rg.addColorStop(1, 'rgba(40,90,140,0)');
     g.fillStyle = rg;
-    g.fillRect(0, sy - BASE_R * fit, W, BASE_R * fit * 2.4);
+    g.fillRect(0, 0, W, H);
 
     const warm = g.createRadialGradient(sx, sy - 10, 0, sx, sy - 10, BASE_R * fit * 1.5);
     warm.addColorStop(0, 'rgba(255,196,120,0.14)');
     warm.addColorStop(1, 'rgba(255,170,90,0)');
     g.fillStyle = warm;
-    g.fillRect(sx - BASE_R * fit * 1.6, 0, BASE_R * fit * 3.2, H);
+    g.fillRect(0, 0, W, H);
+    g.globalCompositeOperation = 'source-over';
+
+    // 雪面上的月光
+    g.globalCompositeOperation = 'lighter';
+    const moon = g.createRadialGradient(cx, gy + 30, 0, cx, gy + 30, Math.max(W, H) * 0.62);
+    moon.addColorStop(0, 'rgba(150,190,230,0.13)');
+    moon.addColorStop(0.45, 'rgba(110,150,190,0.06)');
+    moon.addColorStop(1, 'rgba(70,110,160,0)');
+    g.fillStyle = moon;
+    g.fillRect(0, 0, W, H);
     g.globalCompositeOperation = 'source-over';
 
     // 暗角
     const vg = g.createRadialGradient(cx, H * 0.46, Math.min(W, H) * 0.35, cx, H * 0.46, Math.max(W, H) * 0.82);
     vg.addColorStop(0, 'rgba(0,0,0,0)');
-    vg.addColorStop(1, 'rgba(0,0,0,0.55)');
+    vg.addColorStop(1, 'rgba(0,0,0,0.38)');
     g.fillStyle = vg;
     g.fillRect(0, 0, W, H);
   }
