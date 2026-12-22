@@ -83,6 +83,17 @@
     color:rgba(255,238,214,.72);font-family:ui-monospace,Menlo,Consolas,monospace;
   }
   #gStatus b{color:#ffd490;font-weight:600}
+  #gProg{display:none;height:3px;margin-top:7px;border-radius:2px;background:rgba(255,255,255,.14);overflow:hidden}
+  #gProg.show{display:block}
+  #gProg i{display:block;height:100%;width:0;border-radius:2px;background:linear-gradient(90deg,#ffd490,#ffeccd);transition:width .2s linear}
+  #gRetry{
+    display:none;margin-top:7px;padding:3px 10px;border-radius:8px;cursor:pointer;
+    border:1px solid rgba(255,225,180,.35);background:rgba(255,214,150,.14);
+    color:#ffd490;font-size:10.5px;letter-spacing:.06em;
+    font-family:ui-monospace,Menlo,Consolas,monospace;
+  }
+  #gRetry.show{display:inline-block}
+  #gRetry:hover{background:rgba(255,214,150,.24)}
   /* 顶部手势状态条 */
   #gBar{
     position:fixed;left:50%;transform:translateX(-50%);top:max(38px,5vw);
@@ -126,7 +137,9 @@
     <video id="cam" playsinline muted></video>
     <canvas id="camOverlay" width="400" height="300"></canvas>
   </div>
+  <div id="gProg"><i></i></div>
   <div id="gStatus">手势未开启</div>
+  <button id="gRetry">重试加载</button>
 </div>
 
 <div class="overlay">
@@ -1092,28 +1105,186 @@ async function startCamera() {
   loop();
 }
 
+/* ---------- 加载阶段：进度 / 停滞保护 / 超时 / 重试 ---------- */
+const progEl = $('gProg');
+const progBar = progEl ? progEl.querySelector('i') : null;
+const retryBtn = $('gRetry');
+const MB = (n) => (n / 1048576).toFixed(1);
+
+let stageTimer = null, stageText = '', stageExtra = '', stageStart = 0;
+
+function renderStage() {
+  const sec = Math.round((Date.now() - stageStart) / 1000);
+  status(stageText + (stageExtra ? ' · ' + stageExtra : '') + ' · ' + sec + 's');
+}
+function stage(text, extra) {
+  stageText = text;
+  stageExtra = extra || '';
+  stageStart = Date.now();
+  renderStage();
+  if (!stageTimer) stageTimer = setInterval(renderStage, 500);
+}
+function stageExtraSet(extra) { stageExtra = extra; renderStage(); }
+function endStage() { if (stageTimer) { clearInterval(stageTimer); stageTimer = null; } }
+
+function progress(p) {
+  if (!progEl) return;
+  if (p == null) { progEl.classList.remove('show'); return; }
+  progEl.classList.add('show');
+  progBar.style.width = Math.max(1, Math.min(100, p * 100)).toFixed(1) + '%';
+}
+
+/* 带字节进度 + 15s 停滞自动中止的下载 */
+async function fetchBytes(url, onBytes, expect) {
+  const ctrl = new AbortController();
+  let last = Date.now();
+  const guard = setInterval(function () {
+    if (Date.now() - last > 15000) ctrl.abort(new Error('下载停滞超过 15 秒'));
+  }, 1500);
+  try {
+    const res = await fetch(url, { signal: ctrl.signal, cache: 'force-cache' });
+    if (!res.ok) throw new Error('HTTP ' + res.status + '（' + url.split('/').pop() + '）');
+    // 服务器若开了 gzip 传输，content-length 是压缩后体积，改用预期原始体积
+    let total = res.headers.get('content-encoding') ? 0 : Number(res.headers.get('content-length') || 0);
+    if (!total && expect) total = expect;
+    if (!res.body || !res.body.getReader) {
+      const buf = new Uint8Array(await res.arrayBuffer());
+      if (onBytes) onBytes(buf.length, total || buf.length);
+      return buf;
+    }
+    const reader = res.body.getReader();
+    const parts = [];
+    let got = 0;
+    for (;;) {
+      const r = await reader.read();
+      if (r.done) break;
+      parts.push(r.value);
+      got += r.value.length;
+      last = Date.now();
+      if (onBytes) onBytes(got, total);
+    }
+    const out = new Uint8Array(got);
+    let off = 0;
+    for (let i = 0; i < parts.length; i++) { out.set(parts[i], off); off += parts[i].length; }
+    return out;
+  } finally {
+    clearInterval(guard);
+  }
+}
+
+async function gunzipBytes(u8) {
+  if (typeof DecompressionStream === 'undefined') return null;
+  try {
+    const ds = new DecompressionStream('gzip');
+    const ab = await new Response(new Blob([u8]).stream().pipeThrough(ds)).arrayBuffer();
+    return new Uint8Array(ab);
+  } catch (e) {
+    console.warn('[gesture] gunzip failed', e);
+    return null;
+  }
+}
+
+function withTimeout(promise, ms, msg) {
+  return Promise.race([
+    promise,
+    new Promise(function (_, rej) { setTimeout(function () { rej(new Error(msg)); }, ms); })
+  ]);
+}
+
 async function boot(mode) {
   if (starting || landmarker) return;
+  if (mode === 'camera') panel.classList.add('show');
   starting = true;
+  window.__gestureError = null;
+  if (retryBtn) retryBtn.classList.remove('show');
+
+  const base = new URL('.', location.href).href.replace(/\/$/, '');
+  const forceCPU = /[?&]cpu=1/.test(location.search);
+
   try {
-    status('正在加载手势模型…（首次约十几 MB）');
-    const { FilesetResolver, HandLandmarker } = await import('./vision_bundle.mjs');
-    const base = new URL('.', location.href).href.replace(/\/$/, '');
-    const vision = await FilesetResolver.forVisionTasks(base);
-    const opts = (delegate) => ({
-      baseOptions: { modelAssetPath: base + '/hand_landmarker.task', delegate },
-      runningMode: 'VIDEO',
-      numHands: 1,
-      minHandDetectionConfidence: 0.5,
-      minHandPresenceConfidence: 0.5,
-      minTrackingConfidence: 0.5
-    });
-    try {
-      landmarker = await HandLandmarker.createFromOptions(vision, opts('GPU'));
-    } catch (e) {
-      landmarker = await HandLandmarker.createFromOptions(vision, opts('CPU'));
+    stage('① 载入手势引擎');
+    const mod = await import('./vision_bundle.mjs');
+    const HandLandmarker = mod.HandLandmarker;
+
+    // 原始体积 wasm 9.4MB / 模型 7.8MB；支持 DecompressionStream 时优先取同源 gzip（2.9MB / 5.8MB）
+    const RAW = { wasm: 9423986, model: 7819105 };
+    const GZ = { wasm: 2859144, model: 5817979 };
+
+    // 多源加载：同源 gzip → 同源原文件 → 公共 CDN（jsDelivr / Google 官方模型库）
+    const CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm';
+    const MODEL_CDN = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+
+    async function loadFrom(specs, label, band) {
+      let lastErr = null;
+      for (let i = 0; i < specs.length; i++) {
+        const sp = specs[i];
+        try {
+          stage(label, specs.length > 1 ? '来源 ' + (i + 1) + '/' + specs.length : '…');
+          const bytes = await fetchBytes(sp.url, function (got, total) {
+            const p = Math.min(1, got / (total || sp.expect));
+            progress(band[0] + p * (band[1] - band[0]));
+            stageExtraSet(Math.round(p * 100) + '% · ' + (got / 1048576).toFixed(1) + 'MB');
+          }, sp.expect);
+          if (!sp.gz) return bytes;
+          stage(label + '（解压）');
+          const out = await gunzipBytes(bytes);
+          if (out) return out;
+        } catch (e) {
+          lastErr = e;
+          console.warn('[gesture] 资源加载失败，尝试下一个来源：', sp.url, e);
+        }
+      }
+      throw lastErr || new Error(label + ' 失败');
     }
+
+    progress(0.02);
+    const wasmBytes = await loadFrom([
+      { url: base + '/vision_wasm_internal.wasm.gz', gz: true, expect: GZ.wasm },
+      { url: base + '/vision_wasm_internal.wasm', gz: false, expect: RAW.wasm },
+      { url: CDN + '/vision_wasm_internal.wasm', gz: false, expect: RAW.wasm }
+    ], '② 下载手势引擎', [0.02, 0.30]);
+
+    const modelBytes = await loadFrom([
+      { url: base + '/hand_landmarker.task.gz', gz: true, expect: GZ.model },
+      { url: base + '/hand_landmarker.task', gz: false, expect: RAW.model },
+      { url: MODEL_CDN, gz: false, expect: RAW.model }
+    ], '③ 下载手势模型', [0.30, 0.98]);
+
+    progress(0.99);
+    const wasmUrl = URL.createObjectURL(new Blob([wasmBytes], { type: 'application/wasm' }));
+    const modelUrl = URL.createObjectURL(new Blob([modelBytes], { type: 'application/octet-stream' }));
+    const opts = function (delegate) {
+      return {
+        baseOptions: { modelAssetPath: modelUrl, delegate: delegate },
+        runningMode: 'VIDEO',
+        numHands: 1,
+        minHandDetectionConfidence: 0.5,
+        minHandPresenceConfidence: 0.5,
+        minTrackingConfidence: 0.5
+      };
+    };
+    const vision = { wasmLoaderPath: base + '/vision_wasm_internal.js', wasmBinaryPath: wasmUrl };
+
+    if (forceCPU) {
+      stage('④ CPU 初始化');
+      landmarker = await withTimeout(HandLandmarker.createFromOptions(vision, opts('CPU')), 60000, 'CPU 初始化超时');
+    } else {
+      try {
+        stage('④ GPU 加速初始化');
+        landmarker = await withTimeout(HandLandmarker.createFromOptions(vision, opts('GPU')), 25000, 'GPU 初始化超时');
+      } catch (e) {
+        console.warn('[gesture] GPU 不可用，回退 CPU', e);
+        stage('④ 切换 CPU 初始化');
+        landmarker = await withTimeout(HandLandmarker.createFromOptions(vision, opts('CPU')), 60000, 'CPU 初始化超时');
+      }
+    }
+
+    // 极端情况下自定义 wasm 路径不被接受，退回官方 FilesetResolver
+    if (!landmarker) throw new Error('推理引擎未创建');
     window.__gestureReady = true;
+    progress(null);
+    endStage();
+
     if (mode === 'camera') {
       status('模型就绪 · 请求摄像头权限…');
       await startCamera();
@@ -1124,14 +1295,24 @@ async function boot(mode) {
     }
   } catch (err) {
     console.error('[gesture] init failed', err);
-    window.__gestureError = String(err && err.message || err);
-    status('手势不可用：' + (window.__gestureError || '初始化失败') + '，仍可用鼠标拖动');
+    endStage();
+    progress(null);
+    const msg = String((err && err.message) || err || '未知错误');
+    window.__gestureError = msg;
+    status('<b>手势加载失败</b> · ' + msg + '<br>树仍可鼠标拖动；点下面“重试加载”。若多次失败，多半是网络取不到模型资源。');
+    if (retryBtn) retryBtn.classList.add('show');
     document.getElementById('gBar').classList.remove('show');
     btn.classList.remove('on');
+    panel.classList.add('show');
   } finally {
     starting = false;
   }
 }
+
+if (retryBtn) retryBtn.addEventListener('click', function () {
+  retryBtn.classList.remove('show');
+  boot('camera');
+});
 
 btn.addEventListener('click', function () {
   if (running) {
